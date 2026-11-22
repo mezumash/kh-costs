@@ -97,9 +97,8 @@ String fmtExact(double? v) {
   return '${fmtN(double.parse(parts[0]))}.${parts[1]}';
 }
 
-String valueText(Edit e) => e.value is List
-    ? (e.value as List).map((x) => '₪${fmtExact(numOf(x))}').join(' + ')
-    : fmtExact(numOf(e.value));
+String valueText(Edit e) =>
+    e.value is List ? (e.value as List).map((x) => '₪${fmtExact(numOf(x))}').join(' + ') : fmtExact(numOf(e.value));
 
 void toast(BuildContext c, String t) => ScaffoldMessenger.of(c)
   ..hideCurrentSnackBar()
@@ -216,7 +215,31 @@ class _GateState extends State<Gate> {
   }
 }
 
-// ---------------------------------------------------------------- מסך חודש
+// ---------------------------------------------------------------- מסך חודש (לוח שנה)
+const kDone = Color(0xFF2F7D4A);
+const kPartial = Color(0xFFD4991E);
+const kMissing = Color(0xFFC0392B);
+
+enum Fill { done, partial, missing, future, none }
+
+/// מצב המילוי של חלק יום: שעות + מזון = הושלם. יום שעבר בלי אורחים ובלי נתונים - אין מה למלא.
+Fill fillOf(Block b, bool past) {
+  if (!past) return Fill.future;
+  final n = [b.hours, b.food].where((x) => x != null).length;
+  if (n == 2) return Fill.done;
+  if (n == 0 && (b.guests ?? 0) == 0) return Fill.none;
+  return n == 1 ? Fill.partial : Fill.missing;
+}
+
+Color fillColor(Fill f, ColorScheme cs) => switch (f) {
+  Fill.done => kDone,
+  Fill.partial => kPartial,
+  Fill.missing => kMissing,
+  _ => cs.outlineVariant,
+};
+
+List<String> missingOf(Block b, {bool dinner = false}) => [if (b.hours == null) 'שעות', if (b.food == null) 'מזון'];
+
 class HomeScreen extends StatefulWidget {
   final VoidCallback onLogout;
   const HomeScreen({super.key, required this.onLogout});
@@ -228,23 +251,18 @@ class _HomeScreenState extends State<HomeScreen> {
   String _ym = iso(DateTime.now()).substring(0, 7);
   MonthData? _data;
   bool _loading = false;
-  final _todayKey = GlobalKey();
-  final _scroll = ScrollController();
 
   @override
   void initState() {
     super.initState();
-    _refresh(scroll: true);
+    _refresh();
   }
 
-  Future<void> _refresh({bool scroll = false}) async {
+  Future<void> _refresh() async {
     setState(() => _loading = true);
     try {
       final j = await api.call('month', {'ym': _ym});
-      setState(() => _data = MonthData.fromJson(j));
-      if (scroll) {
-        Future.delayed(const Duration(milliseconds: 300), _scrollToToday);
-      }
+      if (mounted) setState(() => _data = MonthData.fromJson(j));
     } on ApiError catch (e) {
       if (e.code == 'bad_password') return widget.onLogout();
       if (mounted) toast(context, e.message);
@@ -253,12 +271,25 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _scrollToToday() {
-    final box = _todayKey.currentContext?.findRenderObject() as RenderBox?;
-    if (box == null || !_scroll.hasClients || !box.attached) return;
-    final top = box.localToGlobal(Offset.zero).dy;
-    final target = (_scroll.offset + top - kToolbarHeight - 90).clamp(0.0, _scroll.position.maxScrollExtent);
-    _scroll.jumpTo(target);
+  void _shift(int k) {
+    final y = int.parse(_ym.substring(0, 4)), m = int.parse(_ym.substring(5));
+    final d = DateTime(y, m + k, 1);
+    setState(() {
+      _ym = iso(d).substring(0, 7);
+      _data = null;
+    });
+    _refresh();
+  }
+
+  Future<void> _open(DateTime day) async {
+    final d = _data;
+    if (d == null) return;
+    final changed = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => DayScreen(date: day, data: d),
+      ),
+    );
+    if (changed == true) _refresh();
   }
 
   @override
@@ -266,12 +297,18 @@ class _HomeScreenState extends State<HomeScreen> {
     final d = _data;
     final cs = Theme.of(context).colorScheme;
     final upd = d == null || d.updated.isEmpty ? null : DateTime.tryParse(d.updated)?.toLocal();
-    final months = {...?d?.months, _ym}.toList()..sort();
     final y = int.parse(_ym.substring(0, 4)), m = int.parse(_ym.substring(5));
-    final n = DateTime(y, m + 1, 0).day, today = iso(DateTime.now());
+    final now = DateTime.now(), today = iso(now);
+    final thisMonth = _ym == today.substring(0, 7);
+    // אפשר לנווט רק בטווח שהמחשב שולח (חודש קודם עד חודש הבא)
+    final months = [...?d?.months]..sort();
+    final canPrev = months.isEmpty || months.first.compareTo(_ym) < 0;
+    final canNext = months.isEmpty || months.last.compareTo(_ym) > 0;
+
     double tb = 0, td = 0, cb = 0, cd = 0;
+    var missingDays = 0;
     if (d != null) {
-      for (final day in d.days.values) {
+      d.days.forEach((key, day) {
         final b = day['breakfast']!, dn = day['dinner']!;
         if (b.counted) {
           tb += b.guests ?? 0;
@@ -281,21 +318,37 @@ class _HomeScreenState extends State<HomeScreen> {
           td += dn.guests ?? 0;
           cd += dn.total ?? 0;
         }
-      }
+        final past = key.compareTo(today) <= 0;
+        final fb = fillOf(b, past), fd = fillOf(dn, past);
+        if ({fb, fd}.any((f) => f == Fill.partial || f == Fill.missing)) missingDays++;
+      });
     }
     final pend = d?.edits.where((e) => e.pending).length ?? 0;
     String per(double c, double g) => g > 0 ? '₪${(c / g).toStringAsFixed(2)}' : '—';
+
     return Scaffold(
       appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        titleSpacing: 16,
+        title: Row(
           children: [
-            const Text('טבלת עלויות', style: TextStyle(fontWeight: FontWeight.w700)),
-            Text(
-              upd == null
-                  ? 'עוד לא התקבלו נתונים מהמחשב'
-                  : 'עודכן מהמחשב: ${upd.day}/${upd.month} ${upd.hour.toString().padLeft(2, '0')}:${upd.minute.toString().padLeft(2, '0')}',
-              style: const TextStyle(fontSize: 12.5, color: Colors.white70),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: Image.asset('assets/icon.png', width: 32, height: 32),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('טבלת עלויות', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18)),
+                  Text(
+                    upd == null
+                        ? 'ממתין לנתונים מהמחשב'
+                        : 'עודכן ${upd.day}/${upd.month} · ${upd.hour.toString().padLeft(2, '0')}:${upd.minute.toString().padLeft(2, '0')}',
+                    style: const TextStyle(fontSize: 12, color: Colors.white70),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -309,64 +362,358 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       body: RefreshIndicator(
         onRefresh: _refresh,
-        child: SingleChildScrollView(
-          controller: _scroll,
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 32),
+          children: [
+            // ---- מעבר בין חודשים
+            Row(
+              children: [
+                IconButton.filledTonal(
+                  tooltip: 'החודש הקודם',
+                  onPressed: canPrev && !_loading ? () => _shift(-1) : null,
+                  icon: const Icon(Icons.chevron_right),
+                ),
+                Expanded(
+                  child: Column(
+                    children: [
+                      Text('${kMonths[m - 1]} $y', style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w700)),
+                      Text(
+                        d == null
+                            ? ' '
+                            : (missingDays == 0 ? 'כל הימים שעברו מלאים' : '$missingDays ימים עם נתונים חסרים'),
+                        style: TextStyle(fontSize: 13, color: missingDays == 0 ? kDone : kMissing),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton.filledTonal(
+                  tooltip: 'החודש הבא',
+                  onPressed: canNext && !_loading ? () => _shift(1) : null,
+                  icon: const Icon(Icons.chevron_left),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            if (d != null && thisMonth) ...[
+              _TodayCard(date: now, data: d, onOpen: () => _open(DateTime(now.year, now.month, now.day))),
+              const SizedBox(height: 14),
+            ],
+            Row(
+              children: [
+                Expanded(
+                  child: _Kpi('סועדי בוקר', fmtN(tb), 'לאורח ${per(cb, tb)}', kBreakfast, Icons.wb_sunny_outlined),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _Kpi('סועדי ערב', fmtN(td), 'לאורח ${per(cd, td)}', kDinner, Icons.nightlight_outlined),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            if (d != null)
+              _Calendar(year: y, month: m, data: d, today: today, onTap: _open)
+            else
+              const Padding(
+                padding: EdgeInsets.all(40),
+                child: Center(child: CircularProgressIndicator()),
+              ),
+            const SizedBox(height: 10),
+            const _Legend(),
+            if (pend > 0) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(color: kWarn, borderRadius: BorderRadius.circular(12)),
+                child: Row(
+                  children: [
+                    const Icon(Icons.schedule, color: kWarnInk, size: 20),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '$pend שינויים ממתינים - ייכנסו לטבלה בהרצה הבאה (${nextRun()})',
+                        style: const TextStyle(color: kWarnInk),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 6),
+            Text(
+              'נספרים = ימים שנכנסים לסיכום בטבלה (לפחות שני נתונים מלאים)',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Kpi extends StatelessWidget {
+  final String k, v, s;
+  final Color c;
+  final IconData icon;
+  const _Kpi(this.k, this.v, this.s, this.c, this.icon);
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final ink = dark && c == kDinner ? const Color(0xFF9FB1D8) : c;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      decoration: BoxDecoration(
+        color: cs.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: cs.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
             children: [
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
+              Icon(icon, size: 18, color: ink),
+              const SizedBox(width: 6),
+              Text(k, style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant)),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            v,
+            style: const TextStyle(
+              fontSize: 24,
+              fontWeight: FontWeight.w700,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+          Text(
+            s,
+            style: TextStyle(fontSize: 12.5, color: ink, fontWeight: FontWeight.w600),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TodayCard extends StatelessWidget {
+  final DateTime date;
+  final MonthData data;
+  final VoidCallback onOpen;
+  const _TodayCard({required this.date, required this.data, required this.onOpen});
+
+  @override
+  Widget build(BuildContext context) {
+    final key = iso(date);
+    final b = data.block(key, 'breakfast'), dn = data.block(key, 'dinner');
+    final pend = data.pendingOf(key).length;
+    Widget row(String label, IconData icon, Block blk) {
+      final miss = missingOf(blk);
+      final none = fillOf(blk, true) == Fill.none;
+      final ok = miss.isEmpty || none;
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 3),
+        child: Row(
+          children: [
+            Icon(icon, color: Colors.white70, size: 18),
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 38,
+              child: Text(
+                label,
+                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+              ),
+            ),
+            Text('${fmtN(blk.guests)} אורחים', style: const TextStyle(color: Colors.white70)),
+            const Spacer(),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+              decoration: BoxDecoration(
+                color: ok ? const Color(0x3346C37A) : const Color(0x33FFD166),
+                borderRadius: BorderRadius.circular(99),
+              ),
+              child: Text(
+                none ? 'אין אורחים' : (ok ? 'הושלם' : 'חסר: ${miss.join(', ')}'),
+                style: TextStyle(color: ok ? const Color(0xFFB8F0CC) : const Color(0xFFFFE29A), fontSize: 12.5),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Material(
+      borderRadius: BorderRadius.circular(18),
+      clipBehavior: Clip.antiAlias,
+      child: Ink(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            colors: [Color(0xFF8A4524), Color(0xFF5C2A14)],
+            begin: Alignment.topRight,
+            end: Alignment.bottomLeft,
+          ),
+        ),
+        child: InkWell(
+          onTap: onOpen,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      'היום · יום ${kDays[date.weekday % 7]} ${date.day}/${date.month}',
+                      style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w700),
+                    ),
+                    const Spacer(),
+                    if (pend > 0)
+                      Text('$pend ממתינים', style: const TextStyle(color: Color(0xFFFFE29A), fontSize: 12.5)),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                row('בוקר', Icons.wb_sunny_outlined, b),
+                row('ערב', Icons.nightlight_outlined, dn),
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(backgroundColor: kGold, foregroundColor: const Color(0xFF3B2410)),
+                    onPressed: onOpen,
+                    icon: const Icon(Icons.edit_outlined),
+                    label: const Text('מילוי נתוני היום', style: TextStyle(fontWeight: FontWeight.w700)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Calendar extends StatelessWidget {
+  final int year, month;
+  final MonthData data;
+  final String today;
+  final void Function(DateTime) onTap;
+  const _Calendar({
+    required this.year,
+    required this.month,
+    required this.data,
+    required this.today,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final first = DateTime(year, month, 1);
+    final lead = first.weekday % 7; // ראשון = 0, עמודה ימנית (RTL)
+    final n = DateTime(year, month + 1, 0).day;
+    final cells = <Widget>[
+      for (var i = 0; i < lead; i++) const SizedBox.shrink(),
+      for (var k = 1; k <= n; k++) _DayCell(date: DateTime(year, month, k), data: data, today: today, onTap: onTap),
+    ];
+    return Container(
+      padding: const EdgeInsets.fromLTRB(8, 10, 8, 8),
+      decoration: BoxDecoration(
+        color: cs.surface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: cs.outlineVariant),
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              for (final dname in kDays)
+                Expanded(
+                  child: Center(
+                    child: Text(
+                      dname,
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: cs.onSurfaceVariant),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          GridView.count(
+            crossAxisCount: 7,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            mainAxisSpacing: 4,
+            crossAxisSpacing: 4,
+            childAspectRatio: .78,
+            children: cells,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DayCell extends StatelessWidget {
+  final DateTime date;
+  final MonthData data;
+  final String today;
+  final void Function(DateTime) onTap;
+  const _DayCell({required this.date, required this.data, required this.today, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final key = iso(date);
+    final isToday = key == today, past = key.compareTo(today) <= 0;
+    final fb = fillOf(data.block(key, 'breakfast'), past), fd = fillOf(data.block(key, 'dinner'), past);
+    final pend = data.pendingOf(key).isNotEmpty;
+    Widget bar(Fill f) => Expanded(
+      child: Container(
+        height: 5,
+        margin: const EdgeInsets.symmetric(horizontal: 1.5),
+        decoration: BoxDecoration(
+          color: f == Fill.future || f == Fill.none ? Colors.transparent : fillColor(f, cs),
+          border: f == Fill.future || f == Fill.none ? Border.all(color: cs.outlineVariant) : null,
+          borderRadius: BorderRadius.circular(3),
+        ),
+      ),
+    );
+    return Material(
+      color: isToday ? kGold.withValues(alpha: .16) : Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: isToday ? const BorderSide(color: kGold, width: 1.6) : BorderSide.none,
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => onTap(date),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(4, 6, 4, 7),
+          child: Column(
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
                 children: [
-                  for (final mm in months)
-                    ChoiceChip(
-                      label: Text('${kMonths[int.parse(mm.substring(5)) - 1]} ${mm.substring(0, 4)}'),
-                      selected: mm == _ym,
-                      onSelected: (_) {
-                        setState(() {
-                          _ym = mm;
-                          _data = null;
-                        });
-                        _refresh(scroll: true);
-                      },
+                  Text(
+                    '${date.day}',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: isToday ? FontWeight.w800 : FontWeight.w600,
+                      color: past ? cs.onSurface : cs.onSurfaceVariant,
+                    ),
+                  ),
+                  if (pend)
+                    const PositionedDirectional(
+                      top: -2,
+                      end: -9,
+                      child: CircleAvatar(radius: 3.5, backgroundColor: kGold),
                     ),
                 ],
               ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(child: _Tile('סועדי בוקר (נספרים)', fmtN(tb), 'עלות לאורח ${per(cb, tb)}', kBreakfast)),
-                  const SizedBox(width: 10),
-                  Expanded(child: _Tile('סועדי ערב (נספרים)', fmtN(td), 'עלות לאורח ${per(cd, td)}', kDinner)),
-                ],
-              ),
-              if (pend > 0)
-                Padding(
-                  padding: const EdgeInsets.only(top: 10),
-                  child: Text(
-                    '$pend שינויים ממתינים - ייכנסו לטבלה בהרצה הבאה (${nextRun()})',
-                    style: TextStyle(color: cs.onSurfaceVariant),
-                  ),
-                ),
-              const SizedBox(height: 10),
-              if (d != null)
-                for (var k = 1; k <= n; k++)
-                  _DayCard(
-                    key: iso(DateTime(y, m, k)) == today ? _todayKey : null,
-                    date: DateTime(y, m, k),
-                    data: d,
-                    today: today,
-                    onTap: () async {
-                      final changed = await Navigator.of(context).push<bool>(
-                        MaterialPageRoute(
-                          builder: (_) => DayScreen(date: DateTime(y, m, k), data: d),
-                        ),
-                      );
-                      if (changed == true) _refresh();
-                    },
-                  ),
+              const Spacer(),
+              Row(children: [bar(fb), bar(fd)]),
             ],
           ),
         ),
@@ -375,146 +722,46 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-class _Tile extends StatelessWidget {
-  final String k, v, s;
-  final Color c;
-  const _Tile(this.k, this.v, this.s, this.c);
+class _Legend extends StatelessWidget {
+  const _Legend();
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Container(
-      clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
-        color: cs.surface,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: cs.outlineVariant),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(height: 4, color: c),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(k, style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
-                Text(
-                  v,
-                  style: const TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    fontFeatures: [FontFeature.tabularFigures()],
-                  ),
-                ),
-                Text(s, style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _DayCard extends StatelessWidget {
-  final DateTime date;
-  final MonthData data;
-  final String today;
-  final VoidCallback onTap;
-  const _DayCard({super.key, required this.date, required this.data, required this.today, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    final key = iso(date), cs = Theme.of(context).colorScheme;
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final b = data.block(key, 'breakfast'), dn = data.block(key, 'dinner');
-    final past = key.compareTo(today) <= 0;
-    final pend = data.pendingOf(key).length;
-    Widget val(double? v, String what, {bool money = false, bool need = false}) {
-      if (need && past && v == null) {
-        return Container(
-          padding: const EdgeInsets.symmetric(horizontal: 5),
-          decoration: BoxDecoration(color: kWarn, borderRadius: BorderRadius.circular(6)),
-          child: Text('חסר $what', style: const TextStyle(color: kWarnInk)),
-        );
-      }
-      return Text(money ? fmtMoney(v) : fmtN(v), style: const TextStyle(fontFeatures: [FontFeature.tabularFigures()]));
-    }
-
-    Widget dot(String t) => Text(t, style: TextStyle(color: cs.onSurfaceVariant));
-    Widget line(String tag, Color c, List<Widget> items) => Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 44,
-            child: Text(
-              tag,
-              style: TextStyle(fontWeight: FontWeight.w600, color: dark && c == kDinner ? const Color(0xFF9FB1D8) : c),
-            ),
-          ),
-          Expanded(
-            child: Wrap(spacing: 5, runSpacing: 2, crossAxisAlignment: WrapCrossAlignment.center, children: items),
-          ),
-        ],
-      ),
-    );
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Material(
-        color: cs.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: key == today ? kGold : cs.outlineVariant, width: key == today ? 2 : 1),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(14),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        'יום ${kDays[date.weekday % 7]} ${date.day}/${date.month}',
-                        style: const TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                    if (pend > 0)
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                        decoration: BoxDecoration(color: kWarn, borderRadius: BorderRadius.circular(99)),
-                        child: Text('$pend ממתינים', style: const TextStyle(fontSize: 12, color: kWarnInk)),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                line('בוקר', kBreakfast, [
-                  val(b.guests, 'אורחים'),
-                  dot('אורחים ·'),
-                  val(b.hours, 'שעות', need: true),
-                  dot('שעות · מזון'),
-                  val(b.food, 'מזון', money: true, need: true),
-                ]),
-                line('ערב', kDinner, [
-                  val(dn.guests, 'אורחים'),
-                  dot('אורחים ·'),
-                  val(dn.hours, 'שעות', need: true),
-                  dot('שעות · קייטרינג'),
-                  val(dn.catering, 'קייטרינג', money: true),
-                  dot('· מזון'),
-                  val(dn.food, 'מזון', money: true, need: true),
-                ]),
-              ],
-            ),
+    Widget item(Color c, String t, {bool outline = false}) => Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 14,
+          height: 6,
+          decoration: BoxDecoration(
+            color: outline ? Colors.transparent : c,
+            border: outline ? Border.all(color: cs.outlineVariant) : null,
+            borderRadius: BorderRadius.circular(3),
           ),
         ),
-      ),
+        const SizedBox(width: 5),
+        Text(t, style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
+      ],
+    );
+    return Wrap(
+      alignment: WrapAlignment.center,
+      spacing: 14,
+      runSpacing: 6,
+      children: [
+        Text('פס ימני = בוקר · שמאלי = ערב', style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
+        item(kDone, 'הושלם'),
+        item(kPartial, 'חלקי'),
+        item(kMissing, 'חסר'),
+        item(cs.outlineVariant, 'עתידי / אין', outline: true),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const CircleAvatar(radius: 3.5, backgroundColor: kGold),
+            const SizedBox(width: 5),
+            Text('ממתין לעדכון', style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
+          ],
+        ),
+      ],
     );
   }
 }
@@ -663,6 +910,8 @@ class _DayScreenState extends State<DayScreen> {
               selected: {_block},
               onSelectionChanged: (s) => setState(() => _block = s.first),
             ),
+            const SizedBox(height: 12),
+            _Summary(block: v, dinner: _block == 'dinner'),
             const SizedBox(height: 16),
             field('כמות אורחים', _guests, '${now(v.guests)} · מתמלא אוטומטית מהתוכניות; כאן רק לתיקון'),
             field('שעות עבודה', _hours, now(v.hours)),
@@ -773,6 +1022,46 @@ class _EditList extends StatelessWidget {
               ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _Summary extends StatelessWidget {
+  final Block block;
+  final bool dinner;
+  const _Summary({required this.block, required this.dinner});
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final g = block.guests ?? 0, t = block.total;
+    Widget cell(String k, String v) => Expanded(
+      child: Column(
+        children: [
+          Text(
+            v,
+            style: const TextStyle(
+              fontSize: 17,
+              fontWeight: FontWeight.w700,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+          Text(k, style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+        ],
+      ),
+    );
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
+      decoration: BoxDecoration(
+        color: (dinner ? kDinner : kBreakfast).withValues(alpha: .08),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          cell('אורחים', fmtN(block.guests)),
+          cell('עלות כוללת', fmtMoney(t)),
+          cell('עלות לאורח', t != null && g > 0 ? '₪${(t / g).toStringAsFixed(2)}' : '—'),
+        ],
       ),
     );
   }
